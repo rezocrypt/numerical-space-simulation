@@ -1,5 +1,4 @@
-[https://rezocrypt.github.io/numerical-space-simulation/
-]([url](https://rezocrypt.github.io/numerical-space-simulation/))
+[https://rezocrypt.github.io/numerical-space-simulation/](https://rezocrypt.github.io/numerical-space-simulation/)
 
 <img width="1907" height="874" alt="image" src="https://github.com/user-attachments/assets/2d736912-8821-4140-91de-89d325eab1de" />
 
