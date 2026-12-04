@@ -1,0 +1,716 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>N-Body Simulator</title>
+  <style>
+    html,
+    body {
+      margin: 0;
+      height: 100%;
+      background: #000;
+      overflow: hidden;
+    }
+
+    #labels {
+      position: absolute;
+      top: 0;
+      left: 0;
+      pointer-events: none;
+      font-family: -apple-system, sans-serif;
+    }
+
+    .label {
+      position: absolute;
+      font-size: 10px;
+      color: #9a9aa6;
+      font-weight: 500;
+      letter-spacing: 0.02em;
+      transform: translate(-50%, -160%);
+      white-space: nowrap;
+      text-shadow: 0 0 4px #000;
+    }
+  </style>
+</head>
+
+<body>
+  <div id="labels"></div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/OrbitControls.js"></script>
+
+  <script>
+    // ================= Settings =================
+    const SCALE = 1e-11;          // meters -> scene units (Earth orbit = 1.5)
+    const MARKER = 0.006;         // minimum apparent size, as a fraction of camera distance
+    const BODY_SCALE = 40;        // real planet radii x40 (same for all, proportions stay real)
+    const SPIN = 1;               // 1 real second = SPIN hours of planet rotation
+    const TRAIL_LENGTH = 50000;   // max points per trail
+    const FOLLOW_DISTANCE = 0.05; // fly-in distance for plain markers
+    const FOLLOW_RADII = 6;       // fly-in distance for planets, in body radii
+
+    // ================= Textures (swap any URL for a higher-resolution file) =================
+    const T3 = 'https://raw.githubusercontent.com/mrdoob/three.js/r128/examples/textures/planets/';
+    const TX = 'https://raw.githubusercontent.com/jeromeetienne/threex.planets/master/images/';
+
+    // r = radius (km), day = rotation period (h), tilt = axial tilt (deg, >90 = retrograde)
+    // atmo = [color, opacity, size], rings = [inner, outer] in planet radii
+    const BODIES = {
+      Sun: { r: 696340, day: 609.1, tilt: 7.25, color: 0xffcc33, map: TX + 'sunmap.jpg' },
+      Mercury: { r: 2439.7, day: 1407.6, tilt: 0.03, color: 0xb5b5b5, map: TX + 'mercurymap.jpg' },
+      Venus: { r: 6051.8, day: 5832.5, tilt: 177.4, color: 0xe8cda2, map: TX + 'venusmap.jpg', atmo: [0xffd9a0, .22, 1.04] },
+      Earth: {
+        r: 6371, day: 23.93, tilt: 23.44, color: 0x4f8cff, map: T3 + 'earth_atmos_2048.jpg',
+        spec: T3 + 'earth_specular_2048.jpg', norm: T3 + 'earth_normal_2048.jpg', clouds: T3 + 'earth_clouds_1024.png',
+        atmo: [0x5d9dff, .22, 1.05]
+      },
+      Moon: { r: 1737.4, day: 655.7, tilt: 1.5, color: 0xcccccc, map: T3 + 'moon_1024.jpg' },
+      Mars: { r: 3389.5, day: 24.62, tilt: 25.2, color: 0xd1603d, map: TX + 'marsmap1k.jpg', atmo: [0xff9b6a, .09, 1.03] },
+      Jupiter: { r: 69911, day: 9.93, tilt: 3.1, color: 0xd8ca9d, map: TX + 'jupitermap.jpg' },
+      Saturn: { r: 58232, day: 10.66, tilt: 26.7, color: 0xead6a6, map: TX + 'saturnmap.jpg', rings: [1.24, 2.27] },
+      Uranus: { r: 25362, day: 17.24, tilt: 97.8, color: 0x7de3f4, map: TX + 'uranusmap.jpg', atmo: [0x9fe8ff, .14, 1.03] },
+      Neptune: { r: 24622, day: 16.11, tilt: 28.3, color: 0x4b70dd, map: TX + 'neptunemap.jpg', atmo: [0x4d73ff, .16, 1.03] },
+      Pluto: { r: 1188.3, day: 153.3, tilt: 122.5, color: 0xc9b5a0, map: TX + 'plutomap1k.jpg' }
+    };
+
+    // ================= Scene, camera, controls =================
+    const scene = new THREE.Scene();
+
+    const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 1e-6, 5000);
+    camera.up.set(0, 0, 1);              // z is north
+    camera.position.set(0, -35, 22.5);   // 2x closer than before
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true, logarithmicDepthBuffer: true });
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    document.body.appendChild(renderer.domElement);
+
+    const controls = new THREE.OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = true;
+    controls.dampingFactor = 0.06;
+
+    const loader = new THREE.TextureLoader();
+    const tex = url => { const t = loader.load(url); t.anisotropy = renderer.capabilities.getMaxAnisotropy(); return t; };
+    const dist = p => p.distanceTo(camera.position);
+
+    // Star sky: follows the camera so it always looks infinitely far away
+    const sky = new THREE.Mesh(
+      new THREE.SphereGeometry(3000, 64, 32),
+      new THREE.MeshBasicMaterial({ map: tex(TX + 'galaxy_starfield.png'), side: THREE.BackSide, depthWrite: false, color: 0xcccccc })
+    );
+    sky.rotation.x = Math.PI / 2;
+    sky.renderOrder = -1;
+    scene.add(sky);
+
+    // Lights: placing the "Sun" body turns `key` into the Sun's light
+    const ambient = new THREE.AmbientLight(0xffffff, 0.55);
+    const key = new THREE.PointLight(0xffffff, 0.9);
+    key.position.set(40, 50, 30);
+    scene.add(ambient, key);
+
+    // ================= Building bodies =================
+    function canvasTexture(w, h, draw) {
+      const c = document.createElement('canvas'); c.width = w; c.height = h;
+      draw(c.getContext('2d'));
+      return new THREE.CanvasTexture(c);
+    }
+
+    const glowTexture = () => canvasTexture(256, 256, g => {
+      const gr = g.createRadialGradient(128, 128, 10, 128, 128, 128);
+      gr.addColorStop(0, 'rgba(255,230,160,1)'); gr.addColorStop(.18, 'rgba(255,190,90,.55)');
+      gr.addColorStop(.45, 'rgba(255,130,30,.16)'); gr.addColorStop(1, 'rgba(255,100,0,0)');
+      g.fillStyle = gr; g.fillRect(0, 0, 256, 256);
+    });
+
+    // 1D strip of Saturn's ring bands: C ring, B ring, Cassini gap, A ring, Encke gap
+    const ringTexture = () => canvasTexture(1024, 2, g => {
+      for (let x = 0; x < 1024; x++) {
+        const f = x / 1023;
+        let a = f < .28 ? .22 : f < .69 ? .92 : f < .76 ? .05 : f < .98 ? .66 : 0;
+        if (f > .925 && f < .935) a *= .1;
+        a *= .8 + .2 * Math.sin(f * 220) * Math.cos(f * 57);
+        g.fillStyle = `rgba(214,196,164,${Math.max(a, 0)})`;
+        g.fillRect(x, 0, 1, 2);
+      }
+    });
+
+    function makeRings([inner, outer]) {
+      const geo = new THREE.RingGeometry(inner, outer, 256, 1);
+      const pos = geo.attributes.position, uv = geo.attributes.uv, v = new THREE.Vector3();
+      for (let i = 0; i < pos.count; i++) {            // radial UVs so the strip wraps around the ring
+        v.fromBufferAttribute(pos, i);
+        uv.setXY(i, (v.length() - inner) / (outer - inner), .5);
+      }
+      const ring = new THREE.Mesh(geo, new THREE.MeshPhongMaterial({
+        map: ringTexture(), side: THREE.DoubleSide, transparent: true, depthWrite: false, shininess: 2
+      }));
+      ring.rotation.x = -Math.PI / 2;                  // flat around the pole
+      return ring;
+    }
+
+    // Returns { mesh, spinners }. mesh is a unit-radius group, scaled later in updateLabels()
+    function makeBody(id) {
+      const b = BODIES[id];
+      const mesh = new THREE.Group();
+      const tilt = new THREE.Group();                  // pole = +y inside this node
+      tilt.rotation.x = Math.PI / 2 + THREE.MathUtils.degToRad(b.tilt);
+      mesh.add(tilt);
+
+      const mat = id === 'Sun'
+        ? new THREE.MeshBasicMaterial({ map: tex(b.map) })
+        : new THREE.MeshPhongMaterial({ map: tex(b.map), shininess: 4, specular: 0x111111 });
+      if (b.spec) { mat.specularMap = tex(b.spec); mat.specular.set(0x666666); mat.shininess = 22; }
+      if (b.norm) { mat.normalMap = tex(b.norm); mat.normalScale.set(.7, .7); }
+
+      const rate = 2 * Math.PI / b.day * SPIN;
+      const body = new THREE.Mesh(new THREE.SphereGeometry(1, 128, 64), mat);
+      const spinners = [{ m: body, w: rate }];
+      tilt.add(body);
+
+      if (b.clouds) {
+        const clouds = new THREE.Mesh(new THREE.SphereGeometry(1.012, 96, 48),
+          new THREE.MeshPhongMaterial({ map: tex(b.clouds), transparent: true, opacity: .85, depthWrite: false }));
+        tilt.add(clouds);
+        spinners.push({ m: clouds, w: rate * 1.08 });
+      }
+      if (b.atmo) {
+        mesh.add(new THREE.Mesh(new THREE.SphereGeometry(b.atmo[2], 64, 32), new THREE.MeshBasicMaterial({
+          color: b.atmo[0], transparent: true, opacity: b.atmo[1], side: THREE.BackSide,
+          blending: THREE.AdditiveBlending, depthWrite: false
+        })));
+      }
+      if (b.rings) tilt.add(makeRings(b.rings));
+      if (id === 'Sun') {
+        const glow = new THREE.Sprite(new THREE.SpriteMaterial({
+          map: glowTexture(), blending: THREE.AdditiveBlending, depthWrite: false
+        }));
+        glow.scale.set(6, 6, 1);
+        mesh.add(glow);
+      }
+      return { mesh, spinners };
+    }
+
+    // ================= Spacecraft shapes (built from primitives, fit in a ~unit radius) =================
+    // Model axis: +Y is the "forward" direction. Shapes with orient:true point along their velocity.
+    const std = (color, o = {}) => new THREE.MeshStandardMaterial(Object.assign({ color, roughness: .45, metalness: .5 }, o));
+    const part = (geo, mat, x = 0, y = 0, z = 0) => { const m = new THREE.Mesh(geo, mat); m.position.set(x, y, z); return m; };
+
+    function makeRocket() {
+      const mesh = new THREE.Group();
+      const model = new THREE.Group();
+      const white = std(0xf2f2f2, { roughness: .35, metalness: .2 });
+      const red = std(0xd23b2f, { roughness: .4, metalness: .2 });
+      const dark = std(0x333338, { roughness: .6, metalness: .6 });
+
+      model.add(part(new THREE.CylinderGeometry(.26, .26, 1.3, 32), white, 0, -.1, 0));         // body
+      model.add(part(new THREE.CylinderGeometry(.262, .262, .12, 32), red, 0, .25, 0));         // stripe
+      model.add(part(new THREE.ConeGeometry(.26, .6, 32), red, 0, .85, 0));                     // nose
+      model.add(part(new THREE.CylinderGeometry(.18, .26, .18, 24), dark, 0, -.84, 0));         // engine base
+      model.add(part(new THREE.ConeGeometry(.16, .3, 24, 1, true), dark, 0, -1.05, 0).rotateX(Math.PI)); // nozzle
+      const window_ = part(new THREE.SphereGeometry(.09, 16, 16), std(0x5ab4ff, { metalness: .1, roughness: .1, emissive: 0x1a5a99 }), 0, .3, .24);
+      model.add(window_);
+
+      for (let i = 0; i < 4; i++) {                                                             // fins
+        const fin = new THREE.Mesh(new THREE.BoxGeometry(.04, .5, .34), red);
+        fin.position.set(.3, -.7, 0);
+        const pivot = new THREE.Group();
+        pivot.rotation.y = i * Math.PI / 2;
+        pivot.add(fin);
+        model.add(pivot);
+      }
+      mesh.add(model);
+      return { mesh, spinners: [{ m: model, w: 1.2 }] };   // slow roll around its own axis
+    }
+
+    function makeSatellite() {
+      const mesh = new THREE.Group();
+      const model = new THREE.Group();
+      const gold = std(0xd9a53a, { roughness: .3, metalness: .85 });
+      const silver = std(0xc8ccd2, { roughness: .35, metalness: .8 });
+      const panelMat = std(0x1b3d8f, { roughness: .25, metalness: .6, emissive: 0x0a1a44, side: THREE.DoubleSide });
+
+      model.add(part(new THREE.BoxGeometry(.5, .6, .5), gold));                                 // bus
+
+      for (const s of [-1, 1]) {                                                                // solar wings
+        model.add(part(new THREE.CylinderGeometry(.025, .025, .35, 8), silver, s * .42, 0, 0).rotateZ(Math.PI / 2)); // arm
+        const wing = part(new THREE.BoxGeometry(.9, .02, .5), panelMat, s * 1.0, 0, 0);
+        model.add(wing);
+        for (let i = 1; i < 3; i++) {                                                           // panel grid lines
+          model.add(part(new THREE.BoxGeometry(.008, .024, .5), silver, s * (.55 + i * .3), 0, 0));
+        }
+        model.add(part(new THREE.BoxGeometry(.9, .024, .008), silver, s * 1.0, 0, 0));
+      }
+
+      const dish = part(new THREE.SphereGeometry(.26, 24, 12, 0, Math.PI * 2, 0, Math.PI / 2.6), silver, 0, .5, 0);
+      dish.material = std(0xe8eaee, { roughness: .3, metalness: .7, side: THREE.DoubleSide });
+      model.add(dish);                                                                          // antenna dish (opens to +Y)
+      model.add(part(new THREE.CylinderGeometry(.015, .015, .3, 8), silver, 0, .72, 0));        // feed horn
+      model.add(part(new THREE.CylinderGeometry(.01, .01, .5, 6), silver, .18, -.5, .18));      // whip antenna
+      model.add(part(new THREE.CylinderGeometry(.12, .16, .12, 16), std(0x333338), 0, -.36, 0)); // thruster
+      mesh.add(model);
+      mesh.children[0].scale.setScalar(.85);
+      return { mesh, spinners: [{ m: model, w: .35 }] };
+    }
+
+    // Black hole: black event horizon, glowing photon ring, and a swirling accretion disk.
+    // The disk is hot white-gold inside, cooling to deep red outside. The side moving toward
+    // the camera is brighter (Doppler beaming).
+    const ringSprite = (scale, stops) => {
+      const s = new THREE.Sprite(new THREE.SpriteMaterial({
+        map: canvasTexture(256, 256, g => {
+          const gr = g.createRadialGradient(128, 128, 0, 128, 128, 128);
+          for (const [p, c] of stops) gr.addColorStop(p, c);
+          g.fillStyle = gr; g.fillRect(0, 0, 256, 256);
+        }),
+        blending: THREE.AdditiveBlending, depthWrite: false, transparent: true
+      }));
+      s.scale.set(scale, scale, 1);
+      return s;
+    };
+
+    const DISK_VERT = `
+      #include <common>
+      #include <logdepthbuf_pars_vertex>
+      varying vec2 vLocal;
+      varying vec3 vWorld, vCenter, vNormalW;
+      void main() {
+        vLocal = position.xy;
+        vec4 w = modelMatrix * vec4(position, 1.0);
+        vWorld = w.xyz;
+        vCenter = (modelMatrix * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+        vNormalW = normalize(mat3(modelMatrix) * vec3(0.0, 0.0, 1.0));
+        gl_Position = projectionMatrix * viewMatrix * w;
+        #include <logdepthbuf_vertex>
+      }`;
+    const DISK_FRAG = `
+      #include <common>
+      #include <logdepthbuf_pars_fragment>
+      uniform float uTime, uInner, uOuter;
+      varying vec2 vLocal;
+      varying vec3 vWorld, vCenter, vNormalW;
+      float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+      float noiseP(vec2 p, float P) {                       // value noise, periodic in x
+        vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f);
+        float a = hash(vec2(mod(i.x, P), i.y)),       b = hash(vec2(mod(i.x + 1.0, P), i.y));
+        float c = hash(vec2(mod(i.x, P), i.y + 1.0)), d = hash(vec2(mod(i.x + 1.0, P), i.y + 1.0));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
+      void main() {
+        #include <logdepthbuf_fragment>
+        float r = length(vLocal);
+        float x = clamp((r - uInner) / (uOuter - uInner), 0.0, 1.0);   // 0 inner edge .. 1 outer edge
+        float a = atan(vLocal.y, vLocal.x) / 6.2831853;
+        float u1 = a + 0.30 * log(r) - uTime * 0.035;                  // spiral streaks, inner layer faster
+        float u2 = a + 0.55 * log(r) - uTime * 0.07;
+        float n = 0.55 * noiseP(vec2(u1 * 48.0, x * 7.0), 48.0)
+                + 0.45 * noiseP(vec2(u2 * 96.0, x * 18.0), 96.0);
+        float streak = mix(0.45, 1.35, n);
+
+        vec3 col = mix(vec3(1.0, 0.97, 0.9), vec3(1.0, 0.62, 0.22), smoothstep(0.0, 0.35, x));
+        col = mix(col, vec3(0.5, 0.1, 0.04), smoothstep(0.35, 1.0, x));
+        float bright = 1.7 * pow(1.0 - x, 1.8) + 0.12;
+        float fade = smoothstep(0.0, 0.05, x) * (1.0 - smoothstep(0.6, 1.0, x));
+
+        vec3 tangent = normalize(cross(vNormalW, vWorld - vCenter));    // orbital direction of the gas
+        float beam = 1.0 + 0.7 * dot(tangent, normalize(cameraPosition - vWorld));
+
+        gl_FragColor = vec4(col * bright * streak * beam, fade);
+      }`;
+
+    function makeBlackHole() {
+      const mesh = new THREE.Group();
+      const tilt = new THREE.Group();
+      tilt.rotation.x = 0.35;                            // slight tilt so the disk is seen at an angle
+      mesh.add(tilt);
+
+      const horizon = new THREE.Mesh(new THREE.SphereGeometry(.3, 64, 32),
+        new THREE.MeshBasicMaterial({ color: 0x000000 }));
+      tilt.add(horizon);
+
+      const uniforms = { uTime: { value: 0 }, uInner: { value: .42 }, uOuter: { value: 1.25 } };
+      const disk = new THREE.Mesh(new THREE.RingGeometry(.42, 1.25, 256, 8), new THREE.ShaderMaterial({
+        uniforms, vertexShader: DISK_VERT, fragmentShader: DISK_FRAG,
+        transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.AdditiveBlending
+      }));
+      disk.onBeforeRender = () => { uniforms.uTime.value = performance.now() / 1000; };
+      tilt.add(disk);
+
+      mesh.add(ringSprite(1.6, [                         // photon ring, always faces the camera
+        [0, 'rgba(0,0,0,0)'], [.4, 'rgba(0,0,0,0)'], [.44, 'rgba(255,244,225,1)'],
+        [.48, 'rgba(255,175,90,.55)'], [.65, 'rgba(255,120,40,.12)'], [1, 'rgba(0,0,0,0)']
+      ]));
+      mesh.add(ringSprite(4.5, [                         // faint warm haze around the whole system
+        [0, 'rgba(255,150,70,.16)'], [.35, 'rgba(255,110,40,.06)'], [1, 'rgba(0,0,0,0)']
+      ]));
+      return { mesh, spinners: [] };                     // the disk animates itself in the shader
+    }
+
+    // k = apparent size multiplier relative to MARKER, orient = point along velocity
+    // R = real (exaggerated) size in scene units: grows when you zoom in (Earth is ~0.0025)
+    // trail = fixed bright path color, ignores any color passed from script.js
+    const SHAPES = {
+      Rocket: { build: makeRocket, color: 0xff6a4d, k: 3, R: 0.0012, orient: true, trail: 0xffe600 },
+      Satellite: { build: makeSatellite, color: 0x9fd0ff, k: 3, R: 0.0012, orient: false, trail: 0x00ffd5 },
+      Blackhole: { build: makeBlackHole, color: 0xffa040, k: 4, R: 0.004, orient: false, trail: 0xb36bff }
+    };
+
+    // Creates the body (planet, shape or plain colored marker), its trail and its label on first use
+    const objects = {};   // name -> { mesh, trail, el, count, color, id, last, R?, spinners? }
+    const labelsDiv = document.getElementById('labels');
+
+    function ensureObject(name, color, textureId) {
+      if (objects[name]) return objects[name];
+
+      const b = BODIES[textureId];
+      const sh = SHAPES[textureId];
+      const c = new THREE.Color(color ?? b?.color ?? sh?.color ?? Math.random() * 0xffffff);
+      const obj = { count: 0, color: c, id: textureId, last: null, trailLast: null };
+
+      if (b) {
+        Object.assign(obj, makeBody(textureId), { R: b.r * 1000 * SCALE * BODY_SCALE });
+      } else if (sh) {
+        Object.assign(obj, sh.build(), { k: sh.k, R: sh.R, orient: sh.orient });
+      } else {
+        obj.mesh = new THREE.Mesh(
+          new THREE.SphereGeometry(1, 24, 24),
+          new THREE.MeshStandardMaterial({ color: c, roughness: .4, metalness: .15, emissive: c, emissiveIntensity: .18 }));
+      }
+
+      // Trail: a plain Line over a preallocated buffer (constant width, no resampling, cheap)
+      const tg = new THREE.BufferGeometry();
+      tg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(TRAIL_LENGTH * 6), 3));
+      tg.setDrawRange(0, 0);
+      obj.trail = new THREE.LineSegments(tg, new THREE.LineBasicMaterial({
+        color: sh?.trail !== undefined ? new THREE.Color(sh.trail) : c.clone().lerp(new THREE.Color(0xffffff), .35), transparent: true, opacity: 1,
+        blending: THREE.AdditiveBlending, depthWrite: false
+      }));
+      obj.trail.frustumCulled = false;
+
+      obj.el = Object.assign(document.createElement('div'), { className: 'label', textContent: name });
+      scene.add(obj.mesh, obj.trail);
+      labelsDiv.appendChild(obj.el);
+
+      return objects[name] = obj;
+    }
+
+    // ================= Public API (called from script.js) =================
+    // setPosition("Earth", [x,y,z], color?, textureId?, trail = true)   position in meters
+    // textureId: "Sun","Mercury","Venus","Earth","Moon","Mars","Jupiter","Saturn","Uranus","Neptune","Pluto",
+    //            "Rocket","Satellite","Blackhole"
+    // trail=false moves the object without drawing its path
+    const _dir = new THREE.Vector3(), _up = new THREE.Vector3(0, 1, 0);
+
+    window.setPosition = function (name, pos, color, textureId, trail = true) {
+      if (!pos || !pos.every(Number.isFinite)) {       // NaN/Infinity would break the trail
+        console.warn('setPosition: invalid position for', name, pos);
+        return;
+      }
+      const obj = ensureObject(name, color, textureId);
+      const p = new THREE.Vector3(pos[0] * SCALE, pos[1] * SCALE, pos[2] * SCALE);
+
+      if (obj.orient && obj.last) {                    // point rockets along their direction of travel
+        _dir.copy(p).sub(obj.last);
+        if (_dir.lengthSq() > 1e-24) obj.mesh.quaternion.setFromUnitVectors(_up, _dir.normalize());
+      }
+      obj.last = p.clone();
+      obj.mesh.position.copy(p);
+
+      if (obj.id === 'Sun') {                          // the Sun lights the scene
+        key.position.copy(p);
+        key.intensity = 1.7;
+        key.decay = 0;
+        ambient.intensity = 0.22;
+      }
+
+      if (!trail) { obj.trailLast = null; return; }    // move only, no path (and no jump line later)
+
+      if (obj.trailLast) {                             // each step is one segment: trailLast -> p
+        const attr = obj.trail.geometry.attributes.position;
+        if (obj.count >= TRAIL_LENGTH * 2) {           // buffer full: drop the oldest segment
+          attr.array.copyWithin(0, 6);
+          obj.count -= 2;
+        }
+        attr.setXYZ(obj.count++, obj.trailLast.x, obj.trailLast.y, obj.trailLast.z);
+        attr.setXYZ(obj.count++, p.x, p.y, p.z);
+        attr.needsUpdate = true;
+        obj.trail.geometry.setDrawRange(0, obj.count);
+      }
+      obj.trailLast = p;
+    };
+
+    // breakTrails() ends the current path of all objects (or one) so the next point starts a
+    // new, disconnected path. Old paths stay visible.
+    window.breakTrails = function (name) {
+      const list = name ? [objects[name]] : Object.values(objects);
+      for (const o of list) if (o) { o.trailLast = null; o.last = null; }
+    };
+
+    // clearTrails() erases all trails; clearTrails("Earth") one. Dashed orbits are untouched.
+    window.clearTrails = function (name) {
+      const list = name ? [objects[name]] : Object.values(objects);
+      for (const o of list) {
+        if (!o) continue;
+        o.count = 0;
+        o.trailLast = null;
+        o.trail.geometry.setDrawRange(0, 0);
+      }
+    };
+
+    // drawOrbit("Earth", [[x,y,z], ...], color?)   dashed predicted orbit, closed automatically
+    const orbitLines = {};
+
+    // closed: true = always close, false = never close, undefined = close only if the points form a full loop
+    window.drawOrbit = function (name, pts, color, closed) {
+      const obj = ensureObject(name);
+      const c = color !== undefined
+        ? new THREE.Color(color)
+        : obj.color.clone().lerp(new THREE.Color(0xffffff), 0.45);
+
+      const v = pts.map(p => new THREE.Vector3(p[0] * SCALE, p[1] * SCALE, p[2] * SCALE));
+      if (closed === undefined) {                      // auto: gap between ends ~ one normal step => full loop
+        let len = 0;
+        for (let i = 1; i < v.length; i++) len += v[i].distanceTo(v[i - 1]);
+        closed = v.length > 2 && v[0].distanceTo(v[v.length - 1]) < 3 * len / (v.length - 1);
+      }
+      if (closed) v.push(v[0].clone());
+      const geo = new THREE.BufferGeometry().setFromPoints(v);
+      geo.computeBoundingSphere();
+      const r = geo.boundingSphere.radius;
+
+      let line = orbitLines[name];
+      if (!line) {
+        line = orbitLines[name] = new THREE.Line(new THREE.BufferGeometry(),
+          new THREE.LineDashedMaterial({ transparent: true, opacity: .7 }));
+        scene.add(line);
+      }
+      line.geometry.dispose();
+      line.geometry = geo;
+      line.material.color.copy(c);
+      line.material.dashSize = r * 0.02;               // dashes scale with orbit size
+      line.material.gapSize = r * 0.015;
+      line.computeLineDistances();
+    };
+
+    window.clearOrbit = function (name) {
+      const line = orbitLines[name];
+      if (line) { scene.remove(line); line.geometry.dispose(); delete orbitLines[name]; }
+    };
+
+    // ================= Per-frame updates =================
+    // Size: real (x40) radius up close, constant apparent size far away. Also places the labels.
+    function updateLabels() {
+      const tanHalf = Math.tan(camera.fov * Math.PI / 360);
+      for (const o of Object.values(objects)) {
+        const d = dist(o.mesh.position);
+        const radius = Math.max(o.R || 0, d * MARKER * (o.k || 1));
+        o.mesh.scale.setScalar(radius);
+
+        const s = o.mesh.position.clone().project(camera);
+        o.el.style.left = (s.x + 1) / 2 * innerWidth + 'px';
+        o.el.style.top = (1 - s.y) / 2 * innerHeight + 'px';
+        o.el.style.marginTop = -radius / (d * tanHalf) * innerHeight / 2 + 'px';   // keep label above the disc
+        o.el.style.display = s.z > 1 ? 'none' : 'block';
+      }
+    }
+
+    // ================= Navigation =================
+    // Every movement speed is relative to the scale you are looking at:
+    //   - near an object  -> distance to the nearest object's surface (fine control, never enter it)
+    //   - in empty space  -> distance to the nearest object, so crossing the system is fast
+    // The orbit point (controls.target) is never allowed to collapse onto the camera, which was
+    // what made scroll / arrows / drag-pan crawl ("stuck view").
+    //
+    //   Mouse wheel / Shift+↑↓   zoom (in free view, zooming past the limit flies forward instead of stopping)
+    //   ←→↑↓                     free view: pan    following: orbit around the object
+    //   Holding an arrow         accelerates up to 6x
+    //   Click object             fly to it and follow        Esc   release
+
+    let followed = null, flyTo = null, down = null, eyeTarget = null, eyeZoom = 1;
+    controls.enableZoom = false;                        // zoom handled below (OrbitControls zoom can get stuck)
+    controls.minDistance = 0;
+
+    // Distance from p to the nearest object's surface (as drawn)
+    function nearestSurface(p) {
+      let best = Infinity;
+      for (const o of Object.values(objects)) best = Math.min(best, o.mesh.position.distanceTo(p) - o.mesh.scale.x);
+      return Math.max(best, 1e-6);
+    }
+
+    // Closest allowed camera-target distance
+    function minViewDistance() {
+      if (followed) return Math.max(followed.mesh.scale.x * 1.15, 1e-6);   // never inside a body
+      const n = nearestSurface(camera.position);
+      return n === 1e-6 || !isFinite(n) ? 1e-3 : Math.max(0.25 * n, 1e-6);
+    }
+
+    const eyeMode = () => followed && eyeTarget && eyeTarget !== followed;
+    const chaseDistance = () => (followed.R ? followed.R * FOLLOW_RADII : FOLLOW_DISTANCE) * eyeZoom;
+
+    // k < 1 zooms in, k > 1 zooms out
+    function zoomBy(k) {
+      flyTo = null;
+      if (eyeMode()) {                                   // eye mode: change the chase distance
+        const base = followed.R ? followed.R * FOLLOW_RADII : FOLLOW_DISTANCE;
+        eyeZoom = Math.min(1e6, Math.max(eyeZoom * k, followed.mesh.scale.x * 1.3 / base));
+        return;
+      }
+      const off = camera.position.clone().sub(controls.target);
+      const d = off.length(), min = minViewDistance();
+      if (d * k >= min) {
+        camera.position.copy(controls.target).add(off.setLength(d * k));
+      } else if (!followed && k < 1) {                   // free view at the limit: fly forward instead
+        const step = off.normalize().multiplyScalar(-Math.max(d, min) * (1 - k));
+        camera.position.add(step);
+        controls.target.add(step);
+      } else {
+        camera.position.copy(controls.target).add(off.setLength(min));
+      }
+    }
+
+    renderer.domElement.addEventListener('wheel', e => {
+      e.preventDefault();
+      const delta = Math.sign(e.deltaY) * Math.min(Math.abs(e.deltaY) * (e.deltaMode ? 33 : 1), 250);
+      zoomBy(Math.exp(delta * 0.0025));                  // one mouse notch ≈ x1.28
+    }, { passive: false });
+
+    renderer.domElement.addEventListener('pointerdown', e => { down = [e.clientX, e.clientY]; });
+    addEventListener('keydown', e => {
+      if (e.key === 'Escape') { followed = flyTo = eyeTarget = null; eyeZoom = 1; }
+    });
+
+    renderer.domElement.addEventListener('pointerup', e => {
+      if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 5) return;   // it was a drag
+
+      let best = null, bestD = 25;                     // closest object within 25 px
+      for (const o of Object.values(objects)) {
+        const s = o.mesh.position.clone().project(camera);
+        if (s.z > 1) continue;
+        const d = Math.hypot((s.x + 1) / 2 * innerWidth - e.clientX, (1 - s.y) / 2 * innerHeight - e.clientY);
+        if (d < bestD) { bestD = d; best = o; }
+      }
+      followed = best;
+      flyTo = best ? (best.R ? best.R * FOLLOW_RADII : FOLLOW_DISTANCE) : null;
+    });
+
+    function updateFollow() {
+      if (!followed) return;
+
+      const pos = followed.mesh.position;
+      camera.position.add(pos.clone().sub(controls.target));   // move with the object, same offset
+      controls.target.copy(pos);
+
+      if (flyTo !== null) {                                    // smoothly move closer
+        const off = camera.position.clone().sub(controls.target);
+        const len = off.length() + (flyTo - off.length()) * 0.06;
+        camera.position.copy(controls.target).add(off.setLength(len));
+        if (Math.abs(len - flyTo) < flyTo * 0.01) flyTo = null;
+      }
+    }
+
+    // Keeps the view sane every frame: outside bodies, and orbit point not glued to the camera
+    function enforceLimits() {
+      const off = camera.position.clone().sub(controls.target);
+      const d = off.length(), min = minViewDistance();
+      if (d >= min) return;
+      if (followed) camera.position.copy(controls.target).add(off.setLength(min));       // push camera out
+      else controls.target.copy(camera.position).sub(off.setLength(min));               // push target ahead
+    }
+
+    // ---------- Arrow keys ----------
+    const held = new Set();
+    let holdTime = 0, shiftHeld = false;
+    addEventListener('keydown', e => {
+      shiftHeld = e.shiftKey;
+      if (!e.key.startsWith('Arrow') || /INPUT|TEXTAREA|SELECT/.test(e.target.tagName)) return;
+      held.add(e.key);
+      e.preventDefault();
+    });
+    addEventListener('keyup', e => { shiftHeld = e.shiftKey; held.delete(e.key); });
+    addEventListener('blur', () => { held.clear(); shiftHeld = false; });
+
+    const _right = new THREE.Vector3(), _upV = new THREE.Vector3(), _axis = new THREE.Vector3();
+    function updateArrowKeys(dt) {
+      if (!held.size) { holdTime = 0; return; }
+      holdTime += dt;
+      const boost = 1 + 5 * Math.min(holdTime / 1.5, 1);              // 1x -> 6x over 1.5 s
+      const x = held.has('ArrowRight') - held.has('ArrowLeft');
+      const y = held.has('ArrowUp') - held.has('ArrowDown');
+
+      if (shiftHeld || eyeMode()) {                                    // zoom
+        if (y) zoomBy(Math.exp(-y * 1.8 * boost * dt));
+        return;
+      }
+      const off = camera.position.clone().sub(controls.target);
+      if (followed) {                                                  // orbit around the followed object
+        const w = 1.2 * Math.min(boost, 3) * dt;
+        off.applyAxisAngle(camera.up, x * w);
+        const phi = off.angleTo(camera.up);
+        const newPhi = Math.min(Math.PI - .05, Math.max(.05, phi - y * w));
+        _axis.crossVectors(camera.up, off).normalize();
+        off.applyAxisAngle(_axis, newPhi - phi);
+        camera.position.copy(controls.target).add(off);
+      } else {                                                         // pan in screen directions
+        const scale = Math.max(off.length(), nearestSurface(camera.position));
+        _right.setFromMatrixColumn(camera.matrixWorld, 0);
+        _upV.setFromMatrixColumn(camera.matrixWorld, 1);
+        const move = _right.multiplyScalar(x).addScaledVector(_upV, y)
+          .normalize().multiplyScalar(Math.min(scale * 1.2 * boost * dt, 0.5 * nearestSurface(camera.position)));
+        if (x || y) { camera.position.add(move); controls.target.add(move); }
+      }
+    }
+
+    // ================= Main loop =================
+    const clock = new THREE.Clock();
+    function animate() {
+      requestAnimationFrame(animate);
+      const dt = Math.min(clock.getDelta(), 0.1);
+      for (const o of Object.values(objects))
+        for (const s of o.spinners || []) s.m.rotation.y += s.w * dt;
+      updateArrowKeys(dt);
+
+      if (eyeMode()) {                                   // keep eyeTarget in view, chasing the followed object
+        const p = followed.mesh.position, t = eyeTarget.mesh.position;
+        const dir = t.clone().sub(p).normalize();
+        const D = chaseDistance();
+        camera.position.copy(p)
+          .addScaledVector(dir, -D)                  // behind the followed object
+          .addScaledVector(camera.up, D * 0.35);     // a bit above it
+        camera.lookAt(t);
+        controls.target.copy(p);
+      } else {
+        updateFollow();
+        enforceLimits();
+        controls.update();
+      }
+
+      sky.position.copy(camera.position);
+      updateLabels();
+      renderer.render(scene, camera);
+    }
+    animate();
+
+    addEventListener('resize', () => {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+  </script>
+
+  <script src="scripts/linear.js"></script>
+  <script src="scripts/Bodies.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/mathjs/12.4.0/math.min.js"></script>
+  <script src="scripts/GravityEngine.js"></script>
+  <script src="scripts/ElipticPredictor.js"></script>
+  <script src="scripts/ShootingMethod.js"></script>
+  <script src="scripts/other.js"></script>
+
+  <script src="scripts/script.js"></script>
+  <script src="scripts/skycam.js"></script>
+  <script src="scripts/ui.js"></script>
+  <script src="scripts/replay.js"></script>
+
+</body>
+
+</html>
